@@ -59,34 +59,46 @@ jobs:
         with:
           python-version: "3.13"
 
+      # requirements.txt 是 Python 依赖、Android 原生框架和 agent 内核的共同真源。
+      # 不再用会截断 rc/beta 后缀的 grep。输出：
+      #   native_tag=v6.0.0
+      #   core_tag=3.13.15-maafw6.0.0
+      - name: Resolve pinned MaaFramework versions
+        id: maa_versions
+        run: python tools/android/maa_pin.py
+
       # 摊平 PI 资源：assets/interface.json + assets/resource + assets/table + agent → Android/stage
       - name: Stage PI assets
         run: python tools/android/stage.py --version "${GITHUB_REF_NAME:-ci}"
 
-      # MaaFramework 原生库：版本与 requirements.txt 的 maafw 钉版对齐
+      # MaaFramework 原生库：版本与 requirements.txt 的 maafw 钉版对齐。
+      # 显式传 tag，禁止 setup 脚本回退到 GitHub 的 latest（本地构建曾因此拿到 v6，
+      # 而 CI 仍钉在 v5.14.3，两个包的原生 OCR 运行时不同）。
       - name: Download MaaFramework (Android)
         working-directory: Android/MaaFwApp
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MAAFW_TAG: ${{ steps.maa_versions.outputs.native_tag }}
         run: |
-          MAAFW_VER=$(grep -Eo 'maafw==[0-9.]+' ../../requirements.txt | head -1 | cut -d= -f3)
-          python scripts/setup_maa_framework.py --abi arm64-v8a --tag "v${MAAFW_VER}"
+          python scripts/setup_maa_framework.py --abi arm64-v8a --tag "${MAAFW_TAG}"
 
       # Python agent 运行时（Chaquopy）：
       # - opencv-python / cryptography 没有 cp313 Android 轮子 → 排除，cv2 由 agent/cv2.py（numpy 垫片）顶替
       # - cryptography 固定 42.0.8
-      # - 内核 tag 取 maafw 同版本的 MaaAgentCoreAndroid release：3.13.15-maafw<版本>
+      # - 内核 tag 取 maafw 同版本的 MaaAgentCoreAndroid release：3.13.15-maafw<版本>。
+      #   它必须和原生框架一起升级，不能一边 v6、一边仍是旧的 Python binding。
       - name: Build agent runtime
         working-directory: Android/MaaFwApp
+        env:
+          MAA_CORE_TAG: ${{ steps.maa_versions.outputs.core_tag }}
         run: |
-          MAAFW_VER=$(grep -Eo 'maafw==[0-9.]+' ../../requirements.txt | head -1 | cut -d= -f3)
           python scripts/build_agent_bundle.py \
             --out "${GITHUB_WORKSPACE}/Android/agent-dist" \
             --abi arm64-v8a \
             --requirements "${GITHUB_WORKSPACE}/requirements.txt" \
             --exclude opencv-python --exclude cryptography \
             --require cryptography==42.0.8 \
-            --core-tag "3.13.15-maafw${MAAFW_VER}" \
+            --core-tag "${MAA_CORE_TAG}" \
             --extra-index-url https://chaquo.com/pypi-13.1/
 
       - name: Write local.properties
@@ -154,21 +166,17 @@ jobs:
           mv ./*.apk "MaaGumballs-android-arm64-v8a-${TAG}.apk"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
-      # 少铺一个 .so 打包不会失败，要到设备上才发现起不来
+      # 少铺一个 .so 打包不会失败，要到设备上才发现起不来。现在把推理链路和版本也一起验掉，
+      # 不再只查四个 Maa 核心库就放行。
       - name: Check APK native libraries
         if: env.ASSEMBLE == 'release'
         env:
           APK: Android/MaaFwApp/app/build/outputs/apk/release/MaaGumballs-android-arm64-v8a-${{ steps.rename.outputs.tag }}.apk
+          MAAFW_VERSION: ${{ steps.maa_versions.outputs.version }}
         run: |
-          LIBS="libMaaFramework.so libMaaUtils.so libMaaAndroidNativeControlUnit.so libMaaAgentServer.so"
-          entries=$(unzip -Z1 "$APK")
-          for lib in $LIBS; do
-            if ! grep -Fxq "lib/arm64-v8a/$lib" <<< "$entries"; then
-              echo "::error::$APK 缺少 lib/arm64-v8a/$lib"
-              exit 1
-            fi
-          done
-          echo "[OK] native 自检通过：$APK"
+          python tools/android/verify_apk.py \
+            --apk "$APK" \
+            --expected-maafw "${MAAFW_VERSION}"
 
       - name: Upload Debug APK
         if: env.ASSEMBLE != 'release'
